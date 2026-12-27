@@ -1,4 +1,5 @@
 import re
+from bson import ObjectId
 from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError
 
@@ -49,4 +50,30 @@ async def search(q, limit, offset, tagged_only):
         for w in words(raw):
             cond.append({"words": {"$regex": "^" + w}} if raw.endswith("*") else {"words": w})
     cur = d.images.find({"$and": cond}).sort("_id", -1).skip(offset).limit(limit)
+    return await cur.to_list()
+
+counts = {}
+
+async def best_tags(tags, n=2):
+    """The most specific tags that other images share."""
+    scored = []
+    for t in tags[:40]:
+        if t not in counts:
+            if len(counts) > 20000:
+                counts.clear()
+            counts[t] = await d.images.count_documents({"tags": t}, limit=5000)
+        if counts[t] > 1:
+            scored.append((counts[t], t))
+    return [t for _, t in sorted(scored)[:n]]
+
+async def similar(oid, limit, offset, tagged_only):
+    """Images sharing the most tags with this one."""
+    me = await d.images.find_one({"_id": ObjectId(oid)}) if ObjectId.is_valid(oid) else None
+    if not me or not me.get("tags"):
+        return []
+    cur = await d.images.aggregate([
+        {"$match": {"tags": {"$in": me["tags"]}, "_id": {"$ne": me["_id"]},
+                    "status": "ok" if tagged_only else {"$ne": "blocked"}}},
+        {"$addFields": {"score": {"$size": {"$setIntersection": ["$tags", me["tags"]]}}}},
+        {"$sort": {"score": -1, "_id": -1}}, {"$skip": offset}, {"$limit": limit}], allowDiskUse=True)
     return await cur.to_list()

@@ -315,7 +315,10 @@ async def inline(e):
     if not (admin or PUBLIC):
         return await e.answer([], private=True)
     offset = int(e.offset or 0)
-    rows = await db.search(e.text, 30, offset, tagged_only=not admin)
+    if e.text.startswith("like:"):
+        rows = await db.similar(e.text[5:].strip(), 30, offset, not admin)
+    else:
+        rows = await db.search(e.text, 30, offset, tagged_only=not admin)
     by_chat, photos = {}, {}
     for r in rows:
         by_chat.setdefault(r["chat_id"], []).append(r["msg_id"])
@@ -326,8 +329,15 @@ async def inline(e):
                     photos[(cid, m.id)] = m.photo
         except Exception as exc:
             log.warning("cannot read %s: %s", cid, exc)
-    results = [await e.builder.photo(photos[k], id=str(photos[k].id))
-               for r in rows if (k := (r["chat_id"], r["msg_id"])) in photos]
+    results = []
+    for r in rows:
+        k = (r["chat_id"], r["msg_id"])
+        if k in photos:
+            buttons = [Button.switch_inline(f"#{t}"[:30], f"#{t}", same_peer=True)
+                       for t in await db.best_tags(r.get("tags", []))]
+            buttons.append(Button.switch_inline("Similar", f"like:{r['_id']}", same_peer=True))
+            results.append(await e.builder.photo(photos[k], id=str(photos[k].id),
+                                                 buttons=[[x] for x in buttons]))
     await e.answer(results, gallery=True, private=True, cache_time=5,
                    next_offset=str(offset + 30) if len(rows) == 30 else None)
 
