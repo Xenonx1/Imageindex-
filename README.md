@@ -44,3 +44,21 @@ archive's `ai.py`/`bot.py`: check the Render service's Git branch, latest commit
 root directory and build cache, then deploy the commit containing this version.
 The local `ai.py` contains no Cloudflare URL, `trycloudflare` string, or remote
 AI HTTP request.
+
+
+## Historical indexing with a Telegram user session
+
+Telegram restricts `GetHistoryRequest` for bot accounts. Set `SESSION_STRING` in
+Render to a **user-account Telethon StringSession** for an account that is already
+a member of every source channel. The bot token remains the command/inline bot;
+the user session is only the historical reader and photo fetcher.
+
+Add `SESSION_STRING` as a Render secret environment variable (never commit it to
+GitHub, paste it in logs, or share it in chat). Generate it with a trusted
+Telethon StringSession generator on your own machine. Treat it like your account
+password: anyone holding it may be able to access your Telegram account. If it
+is exposed, revoke active sessions in Telegram Settings > Devices and generate
+a new one. Keep two-factor authentication enabled.
+
+After setting the variable, redeploy, then use `/add @channelusername` and
+`/index <chat_id>`. The reader account must be able to view the channel history.

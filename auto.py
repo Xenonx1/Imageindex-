@@ -41,9 +41,7 @@ async def worker(bot, lock):
                 stems = Counter(s for s in (stem(r["caption"]) for r in run) if s)
                 shared = stems.most_common(1)[0][0] if stems else ""
                 for r in run:
-                    from bot import resolve_chat
-                    source_entity = await resolve_chat(chat)
-                    album, name = await context.find(bot, lock, source_entity, r["msg_id"])
+                    album, name = await context.find(bot, lock, chat, r["msg_id"])
                     own = stem(r["caption"])
                     listed = await torrents.names(torrents.key(r["caption"]))
                     names = [n for n in (stem(name) or name, own or shared, stem(album)) if n] + listed

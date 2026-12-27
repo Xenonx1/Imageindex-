@@ -16,18 +16,18 @@ paused = False
 wake = asyncio.Event()
 fetch_lock = asyncio.Lock()     # one history request at a time across all groups
 _entity_cache = {}
+reader = bot  # falls back to bot for live-message-only operation
 
 async def resolve_chat(chat_id):
-    """Resolve a persisted Telegram peer after Render restarts (entity cache is in-memory)."""
+    """Resolve a persisted peer using the user session when configured."""
     if chat_id in _entity_cache:
         return _entity_cache[chat_id]
     try:
-        entity = await bot.get_entity(chat_id)
+        entity = await reader.get_entity(chat_id)
     except (ValueError, TypeError):
-        # Refresh Telegram's dialog/entity cache; this works only if the bot is
-        # currently a member of the source chat.
-        await bot.get_dialogs(limit=None)
-        entity = await bot.get_entity(chat_id)
+        # Refresh dialog cache; the reader must be a member of the source chat.
+        await reader.get_dialogs(limit=None)
+        entity = await reader.get_entity(chat_id)
     _entity_cache[chat_id] = entity
     return entity
 
@@ -77,7 +77,7 @@ async def run_index(chat_id, reply):
         await db.d.chats.update_one({"_id": chat_id}, {"$set": {"indexing": True}})
         chat = await db.d.chats.find_one({"_id": chat_id})
         entity = await resolve_chat(chat_id)
-        latest = await bot.get_messages(entity, limit=1)
+        latest = await reader.get_messages(entity, limit=1)
         if not latest:
             await db.d.chats.update_one({"_id": chat_id}, {"$set": {"indexing": False}})
             return await reply(f"No readable messages in {chat['title']}. Check chat access.")
@@ -87,7 +87,7 @@ async def run_index(chat_id, reply):
         for n, start in enumerate(range(chat["last_id"] + 1, newest_id + 1, 100)):
             ids = list(range(start, min(start + 100, newest_id + 1)))
             async with fetch_lock:
-                batch = await bot.get_messages(entity, ids=ids)
+                batch = await reader.get_messages(entity, ids=ids)
                 await asyncio.sleep(2)      # leaves room for inline searches
             for m in batch:
                 new = await ingest(m, chat)
@@ -125,12 +125,12 @@ async def tagger():
                 if not row:
                     await wake.wait()
                     continue
-                m = await bot.get_messages(row["chat_id"], ids=row["msg_id"])
+                m = await reader.get_messages(await resolve_chat(row["chat_id"]), ids=row["msg_id"])
                 if not m or not m.photo:
                     await db.d.images.delete_one({"_id": row["_id"]})
                     continue
                 source_entity = await resolve_chat(row["chat_id"])
-                album, zipname = await context.find(bot, fetch_lock, source_entity, row["msg_id"])
+                album, zipname = await context.find(reader, fetch_lock, source_entity, row["msg_id"])
                 status, caption, tags = await ai.describe(http, await m.download_media(file=bytes),
                                                           " | ".join(filter(None, [zipname, album])))
                 change = {"$set": {"status": status, "ai": caption}}
@@ -183,7 +183,7 @@ async def command(e):
         await e.reply(HELP)
     elif cmd == "add" and arg:
         try:
-            ent = await bot.get_entity(num or arg)
+            ent = await reader.get_entity(num or arg)
             if isinstance(ent, Chat):
                 return await e.reply("Convert the basic group to a supergroup first.")
             chat_id, title = utils.get_peer_id(ent), utils.get_display_name(ent)
@@ -334,7 +334,7 @@ async def inline(e):
     for cid, ids in by_chat.items():     # fresh fetch: file references expire
         try:
             source_entity = await resolve_chat(cid)
-            for m in await bot.get_messages(source_entity, ids=ids):
+            for m in await reader.get_messages(source_entity, ids=ids):
                 if m and m.photo:
                     photos[(cid, m.id)] = m.photo
         except Exception as exc:
@@ -353,8 +353,20 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
     await db.init(os.environ["MONGODB_URL"])
     await bot.start(bot_token=os.environ["BOT_TOKEN"])
+    global reader
+    session_string = os.getenv("SESSION_STRING", "").strip()
+    if session_string:
+        reader = TelegramClient(StringSession(session_string), int(os.environ["API_ID"]),
+                                os.environ["API_HASH"], receive_updates=False,
+                                flood_sleep_threshold=600)
+        await reader.connect()
+        if not await reader.is_user_authorized():
+            raise RuntimeError("SESSION_STRING is invalid/expired; generate a fresh user session.")
+        log.info("Historical reader user session connected.")
+    else:
+        log.warning("SESSION_STRING not configured: historical channel indexing will fail for bot accounts.")
     worker = asyncio.create_task(tagger())
-    namer = asyncio.create_task(auto.worker(bot, fetch_lock))
+    namer = asyncio.create_task(auto.worker(reader, fetch_lock))
     async for c in db.d.chats.find({"indexing": True}):     # resume after a restart
         jobs[c["_id"]] = asyncio.create_task(run_index(c["_id"], lambda t: bot.send_message(min(ADMINS), t)))
     await bot.run_until_disconnected()

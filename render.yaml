@@ -16,6 +16,7 @@ services:
       - {key: BOT_TOKEN, sync: false}
       - {key: MONGODB_URL, sync: false}
       - {key: ADMIN_ID, sync: false}
+      - {key: SESSION_STRING, sync: false}
       - {key: HF_HOME, value: /var/data/huggingface}
       - {key: TRANSFORMERS_CACHE, value: /var/data/huggingface}
       - {key: CAPTION_MODEL, value: Salesforce/blip-image-captioning-base}
