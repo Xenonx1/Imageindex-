@@ -28,3 +28,19 @@ Use a Render instance with at least 4 GB RAM; 8 GB is preferable with CLIP enabl
 - `PUBLIC_INLINE=true` to permit public inline searches (default admin-only)
 
 Telegram API credentials, MongoDB, and source-chat access are still required. Those are not AI services.
+
+## Important update for existing deployments
+
+After deploying this version, use `/add @channelusername` again for each source
+chat so the running process refreshes its Telegram entity cache. The indexer no
+longer posts a visible `.` probe message to determine the newest message ID.
+It reads the newest message directly. If the bot account cannot read channel
+history, a bot token alone is insufficient for historical indexing: use an
+authorized Telegram user session with suitable access (a separate reader-client
+configuration is required for that deployment).
+
+If Render logs still mention `trycloudflare.com`, the service is not running this
+archive's `ai.py`/`bot.py`: check the Render service's Git branch, latest commit,
+root directory and build cache, then deploy the commit containing this version.
+The local `ai.py` contains no Cloudflare URL, `trycloudflare` string, or remote
+AI HTTP request.

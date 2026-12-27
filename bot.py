@@ -15,6 +15,21 @@ jobs = {}                       # chat_id -> index task
 paused = False
 wake = asyncio.Event()
 fetch_lock = asyncio.Lock()     # one history request at a time across all groups
+_entity_cache = {}
+
+async def resolve_chat(chat_id):
+    """Resolve a persisted Telegram peer after Render restarts (entity cache is in-memory)."""
+    if chat_id in _entity_cache:
+        return _entity_cache[chat_id]
+    try:
+        entity = await bot.get_entity(chat_id)
+    except (ValueError, TypeError):
+        # Refresh Telegram's dialog/entity cache; this works only if the bot is
+        # currently a member of the source chat.
+        await bot.get_dialogs(limit=None)
+        entity = await bot.get_entity(chat_id)
+    _entity_cache[chat_id] = entity
+    return entity
 
 HELP = """/add <id or @username>, /chats, /remove <id>
 /index [id] load old images (resumes), /reindex [id], /stop
@@ -61,14 +76,18 @@ async def run_index(chat_id, reply):
     try:
         await db.d.chats.update_one({"_id": chat_id}, {"$set": {"indexing": True}})
         chat = await db.d.chats.find_one({"_id": chat_id})
-        probe = await bot.send_message(chat_id, ".")     # bots can't read history: find newest ID
-        await probe.delete()
+        entity = await resolve_chat(chat_id)
+        latest = await bot.get_messages(entity, limit=1)
+        if not latest:
+            await db.d.chats.update_one({"_id": chat_id}, {"$set": {"indexing": False}})
+            return await reply(f"No readable messages in {chat['title']}. Check chat access.")
+        newest_id = latest[0].id
         status, found = await reply(f"Indexing {chat['title']}..."), 0
         skip = {"files": 0, "videos": 0, "saved already": 0, "text/deleted": 0}
-        for n, start in enumerate(range(chat["last_id"] + 1, probe.id, 100)):
-            ids = list(range(start, min(start + 100, probe.id)))
+        for n, start in enumerate(range(chat["last_id"] + 1, newest_id + 1, 100)):
+            ids = list(range(start, min(start + 100, newest_id + 1)))
             async with fetch_lock:
-                batch = await bot.get_messages(chat_id, ids=ids)
+                batch = await bot.get_messages(entity, ids=ids)
                 await asyncio.sleep(2)      # leaves room for inline searches
             for m in batch:
                 new = await ingest(m, chat)
@@ -79,7 +98,7 @@ async def run_index(chat_id, reply):
                     skip[kind] += 1
             await db.d.chats.update_one({"_id": chat_id}, {"$set": {"last_id": ids[-1]}})
             if n % 20 == 0:
-                await status.edit(f"{chat['title']}: {ids[-1]}/{probe.id}, new images {found}\nSkipped: {skip}")
+                await status.edit(f"{chat['title']}: {ids[-1]}/{newest_id}, new images {found}\nSkipped: {skip}")
         await db.d.chats.update_one({"_id": chat_id}, {"$set": {"indexing": False}})
         await status.edit(f"Done: {chat['title']}, {found} new images.\nSkipped: {skip}")
     except Exception as exc:
@@ -110,10 +129,8 @@ async def tagger():
                 if not m or not m.photo:
                     await db.d.images.delete_one({"_id": row["_id"]})
                     continue
-                album, zipname = await context.find(bot, fetch_lock, row["chat_id"], row["msg_id"])
-                saved = await db.d.settings.find_one({"_id": "ai"})    # set by the Colab cell
-                if saved:
-                    ai.URL = saved["url"]
+                source_entity = await resolve_chat(row["chat_id"])
+                album, zipname = await context.find(bot, fetch_lock, source_entity, row["msg_id"])
                 status, caption, tags = await ai.describe(http, await m.download_media(file=bytes),
                                                           " | ".join(filter(None, [zipname, album])))
                 change = {"$set": {"status": status, "ai": caption}}
@@ -128,12 +145,6 @@ async def tagger():
                 await db.d.images.update_one({"_id": row["_id"]}, change)
                 told = ""
                 await asyncio.sleep(float(os.getenv("AI_DELAY", "7")))
-            except ai.Busy as exc:
-                log.warning("AI busy: %s", exc)
-                if "check AI_KEY" in str(exc) and told != str(exc):
-                    told = str(exc)
-                    await notify(f"Tagging problem: {exc}")
-                await asyncio.sleep(exc.wait)
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 log.warning("AI server unreachable, will retry: %s", exc)
                 await asyncio.sleep(60)
@@ -176,6 +187,7 @@ async def command(e):
             if isinstance(ent, Chat):
                 return await e.reply("Convert the basic group to a supergroup first.")
             chat_id, title = utils.get_peer_id(ent), utils.get_display_name(ent)
+            _entity_cache[chat_id] = ent
         except Exception as exc:
             return await e.reply(f"Can't open it. Make the bot admin there. {exc}")
         await db.d.chats.update_one({"_id": chat_id}, {"$set": {"title": title},
@@ -321,7 +333,8 @@ async def inline(e):
         by_chat.setdefault(r["chat_id"], []).append(r["msg_id"])
     for cid, ids in by_chat.items():     # fresh fetch: file references expire
         try:
-            for m in await bot.get_messages(cid, ids=ids):
+            source_entity = await resolve_chat(cid)
+            for m in await bot.get_messages(source_entity, ids=ids):
                 if m and m.photo:
                     photos[(cid, m.id)] = m.photo
         except Exception as exc:
