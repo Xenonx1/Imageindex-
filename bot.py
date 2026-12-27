@@ -1,0 +1,246 @@
+import os, asyncio, logging, aiohttp
+from aiohttp import web
+from telethon import TelegramClient, events, utils
+from telethon.sessions import StringSession
+from telethon.tl.types import Chat, MessageActionTopicCreate, MessageActionTopicEdit
+import db, ai
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("bot")
+ADMINS = {int(x) for x in os.environ["ADMIN_ID"].split(",") if x.strip()}
+PUBLIC = os.getenv("PUBLIC_INLINE", "").lower() == "true"
+bot = TelegramClient(StringSession(), int(os.environ["API_ID"]), os.environ["API_HASH"],
+                     flood_sleep_threshold=600)
+jobs = {}                       # chat_id -> index task
+paused = False
+wake = asyncio.Event()
+
+HELP = """/add <id or @username>, /chats, /remove <id>
+/index [id] load old images (resumes), /reindex [id], /stop
+/check, /topics, /title <id> <name>, /stats
+AI: /tagstatus, /tagpause, /tagresume, /retry
+/tag - reply to an image in an added chat to tag it again
+Search: @botname words, #tag, word*"""
+
+def topic_of(m):
+    r = m.reply_to
+    if r and getattr(r, "forum_topic", False):
+        return r.reply_to_top_id or r.reply_to_msg_id
+    return None
+
+async def ingest(m, chat):
+    """Saves one message; also learns forum topic names from service messages."""
+    action = getattr(m, "action", None)
+    if isinstance(action, (MessageActionTopicCreate, MessageActionTopicEdit)) and action.title:
+        tid = m.id if isinstance(action, MessageActionTopicCreate) else topic_of(m)
+        chat.setdefault("topics", {})[str(tid)] = action.title
+        await db.d.chats.update_one({"_id": chat["_id"]}, {"$set": {f"topics.{tid}": action.title}})
+        return 0
+    if m is None or not m.photo:
+        return 0
+    topic = chat.get("topics", {}).get(str(topic_of(m)), "")
+    n = await db.add_image(m, chat["_id"], chat["title"], topic)
+    wake.set()
+    return n
+
+async def run_index(chat_id, reply):
+    try:
+        await db.d.chats.update_one({"_id": chat_id}, {"$set": {"indexing": True}})
+        chat = await db.d.chats.find_one({"_id": chat_id})
+        probe = await bot.send_message(chat_id, ".")     # bots can't read history: find newest ID
+        await probe.delete()
+        status, found = await reply(f"Indexing {chat['title']}..."), 0
+        for n, start in enumerate(range(chat["last_id"] + 1, probe.id, 100)):
+            ids = list(range(start, min(start + 100, probe.id)))
+            for m in await bot.get_messages(chat_id, ids=ids):
+                found += await ingest(m, chat)
+            await db.d.chats.update_one({"_id": chat_id}, {"$set": {"last_id": ids[-1]}})
+            if n % 20 == 0:
+                await status.edit(f"{chat['title']}: {ids[-1]}/{probe.id}, new images {found}")
+            await asyncio.sleep(1)
+        await db.d.chats.update_one({"_id": chat_id}, {"$set": {"indexing": False}})
+        await status.edit(f"Done: {chat['title']}, {found} new images.")
+    except Exception as exc:
+        log.exception("index")
+        await reply(f"Indexing {chat_id} stopped: {exc}\nSend /index {chat_id} to resume.")
+    finally:
+        if jobs.get(chat_id) is asyncio.current_task():
+            jobs.pop(chat_id)
+
+async def notify(text):
+    for a in ADMINS:
+        try:
+            await bot.send_message(a, text)
+        except Exception:
+            pass
+
+async def tagger():
+    told = ""
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180)) as http:
+        while True:
+            wake.clear()
+            try:
+                row = None if paused else await db.d.images.find_one({"status": "new"}, sort=[("_id", -1)])
+                if not row:
+                    await wake.wait()
+                    continue
+                m = await bot.get_messages(row["chat_id"], ids=row["msg_id"])
+                if not m or not m.photo:
+                    await db.d.images.delete_one({"_id": row["_id"]})
+                    continue
+                status, caption, tags = await ai.describe(http, await m.download_media(file=bytes))
+                change = {"$set": {"status": status, "ai": caption}}
+                if status == "ok":
+                    change["$addToSet"] = {"tags": {"$each": tags},
+                                           "words": {"$each": db.words(caption, " ".join(tags))}}
+                await db.d.images.update_one({"_id": row["_id"]}, change)
+                told = ""
+                await asyncio.sleep(float(os.getenv("AI_DELAY", "7")))
+            except ai.Busy as exc:
+                log.warning("AI busy: %s", exc)
+                if "check AI_KEY" in str(exc) and told != str(exc):
+                    told = str(exc)
+                    await notify(f"Tagging problem: {exc}")
+                await asyncio.sleep(exc.wait)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                log.warning("AI server unreachable, will retry: %s", exc)
+                await asyncio.sleep(60)
+            except Exception:
+                log.exception("tagger")
+                if row:
+                    await db.d.images.update_one({"_id": row["_id"]}, {"$set": {"status": "error"}})
+                await asyncio.sleep(10)
+
+@bot.on(events.NewMessage(pattern=r"^/(\w+)(?:@\w+)?(?:\s+(.+))?$", func=lambda e: e.sender_id in ADMINS))
+async def command(e):
+    global paused
+    cmd, arg = e.pattern_match[1].lower(), (e.pattern_match[2] or "").strip()
+    if cmd == "tag" and e.is_reply:
+        m = await e.get_reply_message()
+        r = await db.d.images.update_one({"chat_id": e.chat_id, "msg_id": m.id, "status": {"$ne": "blocked"}},
+                                         {"$set": {"status": "new"}})
+        wake.set()
+        return await e.reply("Queued." if r.matched_count else "That image isn't in the index.")
+    if not e.is_private:
+        return
+    num = int(arg) if arg.lstrip("-").isdigit() else None
+    chats = await db.d.chats.find().to_list()
+    if cmd in ("start", "help"):
+        await e.reply(HELP)
+    elif cmd == "add" and arg:
+        try:
+            ent = await bot.get_entity(num or arg)
+            if isinstance(ent, Chat):
+                return await e.reply("Convert the basic group to a supergroup first.")
+            chat_id, title = utils.get_peer_id(ent), utils.get_display_name(ent)
+        except Exception as exc:
+            return await e.reply(f"Can't open it. Make the bot admin there. {exc}")
+        await db.d.chats.update_one({"_id": chat_id}, {"$set": {"title": title},
+                                    "$setOnInsert": {"last_id": 0, "indexing": False}}, upsert=True)
+        await e.reply(f"Added {title}. Now /index {chat_id}")
+    elif cmd == "chats":
+        lines = [f"{c['title']} | {c['_id']} | {await db.d.images.count_documents({'chat_id': c['_id']})} images"
+                 for c in chats]
+        await e.reply("\n".join(lines) or "No chats. Use /add.")
+    elif cmd == "remove" and num:
+        if num in jobs:
+            jobs.pop(num).cancel()
+        r = await db.d.images.delete_many({"chat_id": num})
+        c = await db.d.chats.delete_one({"_id": num})
+        await e.reply(f"Removed, {r.deleted_count} images deleted." if c.deleted_count else "Not added.")
+    elif cmd in ("index", "reindex"):
+        targets = [c["_id"] for c in chats if not num or c["_id"] == num]
+        if not targets:
+            return await e.reply("Use /add first.")
+        for cid in targets:
+            if cid not in jobs:
+                if cmd == "reindex":
+                    await db.d.chats.update_one({"_id": cid}, {"$set": {"last_id": 0}})
+                jobs[cid] = asyncio.create_task(run_index(cid, e.respond))
+    elif cmd == "stop":
+        for cid in list(jobs):
+            jobs.pop(cid).cancel()
+        await db.d.chats.update_many({}, {"$set": {"indexing": False}})
+        await e.reply("Stopped. /index resumes.")
+    elif cmd == "check":
+        lines = []
+        for c in chats:
+            try:
+                p = await bot.get_permissions(c["_id"], "me")
+                lines.append(f"{c['title']}: {'admin ✓' if p.is_admin else 'NOT admin ✗'}")
+            except Exception as exc:
+                lines.append(f"{c['title']}: ✗ {type(exc).__name__}")
+        await e.reply("\n".join(lines) or "No chats.")
+    elif cmd == "topics":
+        lines = [f"{c['title']}: #{db.slug(t)}" for c in chats for t in c.get("topics", {}).values()]
+        await e.reply("\n".join(lines)[:4000] or "No topics found yet.")
+    elif cmd == "title" and len(arg.split(maxsplit=1)) == 2:
+        cid, name = arg.split(maxsplit=1)
+        cid = int(cid)
+        await db.d.chats.update_one({"_id": cid}, {"$set": {"title": name}})
+        await db.d.images.update_many({"chat_id": cid}, {"$addToSet": {
+            "tags": db.slug(name), "words": {"$each": db.words(name)}}})
+        await e.reply(f"Name set. Tag: #{db.slug(name)}")
+    elif cmd in ("stats", "tagstatus"):
+        cur = await db.d.images.aggregate([{"$group": {"_id": "$status", "n": {"$sum": 1}}}])
+        lines = [f"{r['_id']}: {r['n']}" for r in await cur.to_list()]
+        await e.reply("\n".join(lines + [f"model: {ai.MODEL}", "PAUSED" if paused else "running"]))
+    elif cmd in ("tagpause", "tagresume"):
+        paused = cmd == "tagpause"
+        wake.set()
+        await e.reply("Paused." if paused else "Resumed.")
+    elif cmd == "retry":
+        r = await db.d.images.update_many({"status": {"$in": ["error", "refused"]}}, {"$set": {"status": "new"}})
+        wake.set()
+        await e.reply(f"Queued {r.modified_count} again.")
+
+@bot.on(events.NewMessage())
+async def live(e):
+    if e.photo:
+        chat = await db.d.chats.find_one({"_id": e.chat_id})
+        if chat:
+            await ingest(e.message, chat)
+
+@bot.on(events.MessageDeleted())
+async def deleted(e):
+    if e.chat_id:
+        await db.d.images.delete_many({"chat_id": e.chat_id, "msg_id": {"$in": e.deleted_ids}})
+
+@bot.on(events.InlineQuery())
+async def inline(e):
+    admin = e.sender_id in ADMINS
+    if not (admin or PUBLIC):
+        return await e.answer([], private=True)
+    offset = int(e.offset or 0)
+    rows = await db.search(e.text, 30, offset, tagged_only=not admin)
+    by_chat, photos = {}, {}
+    for r in rows:
+        by_chat.setdefault(r["chat_id"], []).append(r["msg_id"])
+    for cid, ids in by_chat.items():     # fresh fetch: file references expire
+        try:
+            for m in await bot.get_messages(cid, ids=ids):
+                if m and m.photo:
+                    photos[(cid, m.id)] = m.photo
+        except Exception as exc:
+            log.warning("cannot read %s: %s", cid, exc)
+    results = [await e.builder.photo(photos[k], id=str(photos[k].id))
+               for r in rows if (k := (r["chat_id"], r["msg_id"])) in photos]
+    await e.answer(results, gallery=True, private=True, cache_time=5,
+                   next_offset=str(offset + 30) if len(rows) == 30 else None)
+
+async def main():
+    app = web.Application()
+    app.router.add_get("/", lambda _: web.Response(text="ok"))
+    app.router.add_get("/health", lambda _: web.Response(text="ok"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
+    await db.init(os.environ["MONGODB_URL"])
+    await bot.start(bot_token=os.environ["BOT_TOKEN"])
+    worker = asyncio.create_task(tagger())
+    async for c in db.d.chats.find({"indexing": True}):     # resume after a restart
+        jobs[c["_id"]] = asyncio.create_task(run_index(c["_id"], lambda t: bot.send_message(min(ADMINS), t)))
+    await bot.run_until_disconnected()
+
+if __name__ == "__main__":
+    bot.loop.run_until_complete(main())
