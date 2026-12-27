@@ -1,5 +1,5 @@
 """Finds the batch name and album caption that belong to an image."""
-import os, re, asyncio
+import os, re, time, asyncio
 from urllib.parse import unquote_plus
 
 ARCHIVE = re.compile(r"\.(zip|rar|7z|cbz|cbr|torrent)(\.\d+)?$", re.I)
@@ -7,6 +7,7 @@ JUNK = re.compile(r"^(\[[^\]]*\]\.?)?t?\d+$", re.I)     # names like [site].t123
 POSITION = os.getenv("ZIP_POSITION", "nearest")          # nearest | before | after
 RANGE = 20
 cache = {}
+busy_until = 0
 
 def clean(name):
     name = ARCHIVE.sub("", name or "").strip()
@@ -23,9 +24,11 @@ def entry(m):
 async def load(bot, lock, chat_id, msg_id):
     if (chat_id, msg_id) not in cache:
         ids = list(range(max(1, msg_id - 80), msg_id + RANGE + 1))
+        while time.time() < busy_until:
+            await asyncio.sleep(5)
         async with lock:
             msgs = await bot.get_messages(chat_id, ids=ids)
-            await asyncio.sleep(1)
+            await asyncio.sleep(3)
         if len(cache) > 5000:
             cache.clear()
         for i, m in zip(ids, msgs):

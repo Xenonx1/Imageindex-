@@ -1,4 +1,4 @@
-import os, re, asyncio, logging, aiohttp
+import os, re, time, asyncio, logging, aiohttp
 from aiohttp import web
 from telethon import TelegramClient, Button, events, utils
 from telethon.sessions import StringSession
@@ -14,6 +14,7 @@ bot = TelegramClient(StringSession(), int(os.environ["API_ID"]), os.environ["API
 jobs = {}                       # chat_id -> index task
 paused = False
 wake = asyncio.Event()
+recent = {}                     # (chat, msg) -> (photo, time); avoids refetching
 fetch_lock = asyncio.Lock()     # one history request at a time across all groups
 
 HELP = """/add <id or @username>, /chats, /remove <id>
@@ -320,21 +321,35 @@ async def inline(e):
     else:
         rows = await db.search(e.text, 30, offset, tagged_only=not admin)
     by_chat, photos = {}, {}
+    context.busy_until = time.time() + 60        # name tagger steps aside while you search
+    if len(recent) > 3000:
+        recent.clear()
     for r in rows:
-        by_chat.setdefault(r["chat_id"], []).append(r["msg_id"])
-    for cid, ids in by_chat.items():     # fresh fetch: file references expire
+        k = (r["chat_id"], r["msg_id"])
+        if k in recent and time.time() - recent[k][1] < 1800:
+            photos[k] = recent[k][0]
+        else:
+            by_chat.setdefault(k[0], []).append(k[1])
+
+    async def fetch(cid, ids):
         try:
             for m in await bot.get_messages(cid, ids=ids):
                 if m and m.photo:
                     photos[(cid, m.id)] = m.photo
+                    recent[(cid, m.id)] = (m.photo, time.time())
         except Exception as exc:
             log.warning("cannot read %s: %s", cid, exc)
+
+    if by_chat:          # answer within Telegram's time limit, even if some chats are slow
+        _, late = await asyncio.wait([asyncio.create_task(fetch(c, i)) for c, i in by_chat.items()], timeout=6)
+        for task in late:
+            task.cancel()
     results = []
     for r in rows:
         k = (r["chat_id"], r["msg_id"])
         if k in photos:
             buttons = [Button.switch_inline(f"#{t}"[:30], f"#{t}", same_peer=True)
-                       for t in await db.best_tags(r.get("tags", []))]
+                       for t in db.best_tags(r.get("tags", []))]
             buttons.append(Button.switch_inline("Similar", f"like:{r['_id']}", same_peer=True))
             results.append(await e.builder.photo(photos[k], id=str(photos[k].id),
                                                  buttons=[[x] for x in buttons]))
@@ -351,6 +366,7 @@ async def main():
     await db.init(os.environ["MONGODB_URL"])
     await bot.start(bot_token=os.environ["BOT_TOKEN"])
     worker = asyncio.create_task(tagger())
+    totals = asyncio.create_task(db.refresh_counts())
     namer = asyncio.create_task(auto.worker(bot, fetch_lock))
     async for c in db.d.chats.find({"indexing": True}):     # resume after a restart
         jobs[c["_id"]] = asyncio.create_task(run_index(c["_id"], lambda t: bot.send_message(min(ADMINS), t)))

@@ -1,4 +1,4 @@
-import re
+import re, asyncio, logging
 from bson import ObjectId
 from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError
@@ -54,17 +54,22 @@ async def search(q, limit, offset, tagged_only):
 
 counts = {}
 
-async def best_tags(tags, n=2):
+async def refresh_counts():
+    """Keeps tag totals in memory so inline search never waits for them."""
+    while True:
+        try:
+            cur = await d.images.aggregate([{"$unwind": "$tags"}, {"$group": {"_id": "$tags", "n": {"$sum": 1}}},
+                                            {"$match": {"n": {"$gt": 1}}}], allowDiskUse=True)
+            fresh = {r["_id"]: r["n"] async for r in cur}
+            counts.clear()
+            counts.update(fresh)
+        except Exception:
+            logging.getLogger("db").exception("tag counts")
+        await asyncio.sleep(600)
+
+def best_tags(tags, n=2):
     """The most specific tags that other images share."""
-    scored = []
-    for t in tags[:40]:
-        if t not in counts:
-            if len(counts) > 20000:
-                counts.clear()
-            counts[t] = await d.images.count_documents({"tags": t}, limit=5000)
-        if counts[t] > 1:
-            scored.append((counts[t], t))
-    return [t for _, t in sorted(scored)[:n]]
+    return sorted((t for t in tags if t in counts), key=counts.get)[:n]
 
 async def similar(oid, limit, offset, tagged_only):
     """Images sharing the most tags with this one."""
