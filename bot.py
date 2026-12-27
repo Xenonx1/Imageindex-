@@ -242,7 +242,7 @@ async def command(e):
         if arg.lower() != "confirm":
             return await e.reply(f"{len(rows)} blocked images. /purge confirm deletes them from their "
                                  "chats for good, without showing them.")
-        by_chat, done, failed = {}, 0, 0
+        by_chat, done, failed, errors = {}, 0, 0, set()
         for r in rows:
             by_chat.setdefault(r["chat_id"], []).append(r)
         for cid, items in by_chat.items():
@@ -255,10 +255,11 @@ async def command(e):
                     await bot.delete_messages(cid, [r["msg_id"] for r in part])
                     await db.d.images.delete_many({"_id": {"$in": [r["_id"] for r in part]}})
                     done += len(part)
-                except Exception:
+                except Exception as exc:
                     log.exception("purge")
                     failed += len(part)
-        await e.reply(f"Deleted {done}. Failed {failed} (give the bot delete permission and run again).")
+                    errors.add(f"{cid}: {type(exc).__name__}: {exc}"[:200])
+        await e.reply("\n".join([f"Deleted {done}. Failed {failed}."] + sorted(errors))[:4000])
     elif cmd == "retry":
         again = ["error", "refused"] + (["ok"] if arg.lower() == "all" else [])
         r = await db.d.images.update_many({"status": {"$in": again}}, {"$set": {"status": "new"}})
