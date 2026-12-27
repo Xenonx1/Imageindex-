@@ -4,10 +4,13 @@ import os, re, base64, aiohttp
 URL = os.getenv("AI_URL", "https://api.groq.com/openai/v1").rstrip("/")
 KEY = os.getenv("AI_KEY", "")
 MODEL = os.getenv("AI_MODEL", "qwen/qwen3.8-27b")
-PROMPT = """If this image is sexual or shows nudity and anyone in it could be under 18, reply only: BLOCK
+PROMPT = """First check: if this image is sexual or shows nudity and any person or character in it, real or drawn, is or looks under 18, reply only: BLOCK
 Otherwise reply in exactly this format:
-CAPTION: one or two factual sentences about what is visible, including readable text
-TAGS: 10 to 15 lowercase English hashtags"""
+CAPTION: one factual sentence, including readable text
+TAGS: 15 to 25 short comma-separated search tags, one or two words each
+Cover: type (photo, cosplay, anime, hentai, screenshot, meme), character and series if clearly recognizable, number of people, hair, clothing, pose, setting, colors, and any adult category that clearly applies (example: futa).
+Never name real people."""
+REFUSAL = re.compile(r"\b(i can[’']?t|i cannot|i won[’']?t|i am unable|i[’']m unable|i[’']m sorry|not able to)\b", re.I)
 
 class Busy(Exception):
     def __init__(self, wait, why):
@@ -32,9 +35,12 @@ async def describe(http, data):
             return "error", "", []
         text = (await r.json())["choices"][0]["message"].get("content") or ""
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
-    if text.upper().startswith("BLOCK"):
+    if re.match(r"\W*BLOCK\b", text, re.I) or re.search(r"^\W*BLOCK\W*$", text, re.M):
         return "blocked", "", []
-    found = re.search(r"CAPTION:\s*(.*?)\s*TAGS:(.*)", text, re.S | re.I)
-    if not found:
+    if not text or REFUSAL.search(text[:200]):
         return "refused", "", []
-    return "ok", found[1], list(dict.fromkeys(t.lower() for t in re.findall(r"#(\w+)", found[2])))
+    parts = re.split(r"\bTAGS\b\W*", text, maxsplit=1, flags=re.I)
+    caption = re.sub(r"^\W*CAPTION\W*", "", parts[0], flags=re.I).strip()[:600]
+    raw = re.split(r"[,\n#]+", parts[1]) if len(parts) > 1 else []
+    tags = ["_".join(re.findall(r"[^\W_]+", t.lower())) for t in raw]
+    return "ok", caption, list(dict.fromkeys(t for t in tags if 0 < len(t) <= 30))[:30]

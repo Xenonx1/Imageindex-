@@ -18,7 +18,7 @@ wake = asyncio.Event()
 HELP = """/add <id or @username>, /chats, /remove <id>
 /index [id] load old images (resumes), /reindex [id], /stop
 /check, /topics, /title <id> <name>, /stats
-AI: /tagstatus, /tagpause, /tagresume, /retry
+AI: /tagstatus, /tagpause, /tagresume, /retry [all]
 /tag - reply to an image in an added chat to tag it again
 /tags [word] - popular tags as search buttons
 Search: @botname words, #tag, word*"""
@@ -51,16 +51,22 @@ async def run_index(chat_id, reply):
         probe = await bot.send_message(chat_id, ".")     # bots can't read history: find newest ID
         await probe.delete()
         status, found = await reply(f"Indexing {chat['title']}..."), 0
+        skip = {"files": 0, "videos": 0, "saved already": 0, "text/deleted": 0}
         for n, start in enumerate(range(chat["last_id"] + 1, probe.id, 100)):
             ids = list(range(start, min(start + 100, probe.id)))
             for m in await bot.get_messages(chat_id, ids=ids):
-                found += await ingest(m, chat)
+                new = await ingest(m, chat)
+                found += new
+                if not new:
+                    kind = ("saved already" if m and m.photo else "videos" if m and m.video
+                            else "files" if m and m.document else "text/deleted")
+                    skip[kind] += 1
             await db.d.chats.update_one({"_id": chat_id}, {"$set": {"last_id": ids[-1]}})
             if n % 20 == 0:
-                await status.edit(f"{chat['title']}: {ids[-1]}/{probe.id}, new images {found}")
+                await status.edit(f"{chat['title']}: {ids[-1]}/{probe.id}, new images {found}\nSkipped: {skip}")
             await asyncio.sleep(1)
         await db.d.chats.update_one({"_id": chat_id}, {"$set": {"indexing": False}})
-        await status.edit(f"Done: {chat['title']}, {found} new images.")
+        await status.edit(f"Done: {chat['title']}, {found} new images.\nSkipped: {skip}")
     except Exception as exc:
         log.exception("index")
         await reply(f"Indexing {chat_id} stopped: {exc}\nSend /index {chat_id} to resume.")
@@ -206,7 +212,8 @@ async def command(e):
         wake.set()
         await e.reply("Paused." if paused else "Resumed.")
     elif cmd == "retry":
-        r = await db.d.images.update_many({"status": {"$in": ["error", "refused"]}}, {"$set": {"status": "new"}})
+        again = ["error", "refused"] + (["ok"] if arg.lower() == "all" else [])
+        r = await db.d.images.update_many({"status": {"$in": again}}, {"$set": {"status": "new"}})
         wake.set()
         await e.reply(f"Queued {r.modified_count} again.")
 
