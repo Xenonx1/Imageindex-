@@ -1,49 +1,53 @@
-"""Any OpenAI-compatible vision API. Defaults to Groq."""
-import os, re, base64, aiohttp
-
-URL = os.getenv("AI_URL", "https://api.groq.com/openai/v1").rstrip("/")
-KEY = os.getenv("AI_KEY", "")
-MODEL = os.getenv("AI_MODEL", "qwen/qwen3.8-27b")
-PROMPT = """First check: if this image is sexual or shows nudity and any person or character in it, real or drawn, is or looks under 18, reply only: BLOCK
-Otherwise reply in exactly this format:
-CAPTION: one factual sentence, including readable text
-SCENE: one sentence on the overall scene: place, what is happening, lighting and mood
-TAGS: 20 to 30 short comma-separated search tags, one or two words each
-Cover: type (photo, cosplay, anime, hentai, screenshot, meme), character and series if clearly recognizable, number of people, hair, clothing, pose, setting, overall scene, activity, mood, colors, and any adult category that clearly applies (example: futa).
-Never name real people."""
-REFUSAL = re.compile(r"\b(i can[’']?t|i cannot|i won[’']?t|i am unable|i[’']m unable|i[’']m sorry|not able to)\b", re.I)
-
-class Busy(Exception):
-    def __init__(self, wait, why):
-        super().__init__(why)
-        self.wait = wait
-
-async def describe(http, data, context=""):
-    """Returns (status, caption, tags)."""
-    image = "data:image/jpeg;base64," + base64.b64encode(data).decode()
-    body = {"model": MODEL, "max_tokens": 800, "temperature": 0.2, "messages": [{"role": "user", "content": [
-        {"type": "text", "text": PROMPT + (
-            "\nText posted with this batch (use it for character and series tags; reply BLOCK if it "
-            "indicates a minor in sexual content): " + context if context else "")}, {"type": "image_url", "image_url": {"url": image}}]}]}
-    if "groq.com" in URL:
-        body["reasoning_effort"] = "none"
-    headers = {"Authorization": f"Bearer {KEY}"} if KEY else {}
-    async with http.post(f"{URL}/chat/completions", json=body, headers=headers) as r:
-        if r.status == 429 or r.status >= 500:
-            wait = float(r.headers.get("retry-after") or 60)
-            raise Busy(min(wait, 3600), f"HTTP {r.status}")
-        if r.status in (401, 403, 404):
-            raise Busy(1800, f"HTTP {r.status}: check AI_KEY / AI_MODEL. {(await r.text())[:200]}")
-        if r.status >= 300:
-            return "error", "", []
-        text = (await r.json())["choices"][0]["message"].get("content") or ""
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
-    if re.match(r"\W*BLOCK\b", text, re.I) or re.search(r"^\W*BLOCK\W*$", text, re.M):
-        return "blocked", "", []
-    if not text or REFUSAL.search(text[:200]):
-        return "refused", "", []
-    parts = re.split(r"\bTAGS\b\W*", text, maxsplit=1, flags=re.I)
-    caption = re.sub(r"^\W*CAPTION\W*", "", parts[0], flags=re.I).strip()[:600]
-    raw = re.split(r"[,\n#]+", parts[1]) if len(parts) > 1 else []
-    tags = ["_".join(re.findall(r"[^\W_]+", t.lower())) for t in raw]
-    return "ok", caption, list(dict.fromkeys(t for t in tags if 0 < len(t) <= 30))[:30]
+"""Local-only image tagging: BLIP captions, CLIP tags, and NSFW classification."""
+import os, re, io, asyncio, logging
+from PIL import Image, ImageOps
+log = logging.getLogger("local_vision")
+CAPTION_MODEL = os.getenv("CAPTION_MODEL", "Salesforce/blip-image-captioning-base")
+NSFW_MODEL = os.getenv("NSFW_MODEL", "Falconsai/nsfw_image_detection")
+CLIP_MODEL = os.getenv("CLIP_MODEL", "openai/clip-vit-base-patch32")
+ENABLE_CLIP = os.getenv("ENABLE_CLIP_TAGS", "true").lower() == "true"
+DEVICE = 0 if os.getenv("TORCH_DEVICE", "cpu").lower() == "cuda" else -1
+MODEL = CAPTION_MODEL + " / " + NSFW_MODEL
+LABELS = [
+"a portrait","a group of people","a selfie","a woman","a man","a child","an animal","a dog","a cat","a bird",
+"a landscape","a mountain","a beach","an ocean","a lake","a forest","a city street","a city skyline","a building",
+"an indoor room","a bedroom","a living room","a kitchen","an office","a restaurant","a vehicle","a car","a motorcycle",
+"a bicycle","a train","an aircraft","food","a meal","a dessert","a drink","a flower","a plant","a sports activity",
+"a dance","a concert","a performance","a computer screenshot","a phone screenshot","a document","a drawing",
+"a painting","digital art","anime art","a cartoon","a comic panel","a 3d render","a meme","a product photo",
+"fashion","a costume","a uniform","a close-up","a full body view","a night scene","a sunset","a sunrise",
+"a daytime outdoor scene","an indoor scene","a wedding","a party","a family gathering","a workout","a game"]
+_pipes = {}
+def _pipe(task, model):
+    key=(task,model)
+    if key not in _pipes:
+        from transformers import pipeline
+        log.info("Loading local model %s (%s)",model,task)
+        _pipes[key]=pipeline(task,model=model,device=DEVICE)
+    return _pipes[key]
+def _slug(s): return "_".join(re.findall(r"[^\\W_]+",(s or "").lower()))[:40]
+def _analyze(data, context=""):
+    im=ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    im.thumbnail((1280,1280))
+    caption=(_pipe("image-to-text",CAPTION_MODEL)(im,max_new_tokens=60)[0].get("generated_text") or "").strip()
+    tags=set(_slug(w) for w in re.findall(r"[^\\W_]{3,}",caption.lower()))
+    if ENABLE_CLIP:
+        try:
+            scored=_pipe("zero-shot-image-classification",CLIP_MODEL)(im,candidate_labels=LABELS)
+            for x in scored[:20]:
+                if float(x.get("score",0)) >= 0.075:
+                    t=re.sub(r"^(a photograph of |a |an )","",x["label"])
+                    if _slug(t): tags.add(_slug(t))
+        except Exception: log.exception("CLIP classification failed")
+    scores=_pipe("image-classification",NSFW_MODEL)(im)
+    vals={str(x.get("label","")).lower():float(x.get("score",0)) for x in scores}
+    adult=max((v for k,v in vals.items() if any(q in k for q in ("nsfw","porn","explicit","adult"))),default=0)
+    safe=max((v for k,v in vals.items() if any(q in k for q in ("normal","safe"))),default=0)
+    if adult >= 0.55 and adult > safe: tags.update(("nsfw","adult_content"))
+    tags.update(_slug(w) for w in re.findall(r"[^\\W_]{3,}",(context or "").lower()))
+    return "ok",caption[:600],sorted(t for t in tags if len(t)>1)[:80]
+async def describe(http,data,context=""):
+    try: return await asyncio.to_thread(_analyze,data,context)
+    except Exception:
+        log.exception("Local image analysis failed")
+        return "error","",[]

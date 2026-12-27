@@ -1,13 +1,30 @@
-# Telegram image search bot
+# Telegram Image Indexer — local vision edition
 
-Environment: API_ID, API_HASH, BOT_TOKEN, MONGODB_URL, ADMIN_ID, AI_KEY (console.groq.com)
-Optional: AI_URL, AI_MODEL, AI_DELAY (seconds between images), PUBLIC_INLINE=true
+This project retains the original Telethon/MongoDB indexer, commands, torrent and filename tagging, batch tagging, topic/album context, inline search and pagination. The remote OpenAI-compatible vision API is replaced by local Hugging Face inference. No AI API key or hosted inference endpoint is used.
 
-1. @BotFather: /setinline
-2. Upload these files to GitHub, deploy on Render.
-3. Make the bot admin (with delete permission; post permission in channels).
-4. Send the bot /add -100..., then /index -100... and /help.
+## Local models
+- BLIP (`Salesforce/blip-image-captioning-base`) creates image captions.
+- CLIP (`openai/clip-vit-base-patch32`) classifies scenes/objects against a searchable vocabulary and adds tags.
+- `Falconsai/nsfw_image_detection` adds `nsfw` and `adult_content` tags when its score exceeds the threshold.
+- Existing album, topic, filename, torrent and `/batch` context is also indexed.
 
-## Other AI providers
-Set AI_URL to any OpenAI-compatible endpoint that accepts images (ending in /v1), plus AI_KEY and AI_MODEL.
-This also works with a JoyCaption server you host on a GPU (vLLM). Then send /retry.
+Models are downloaded at first startup and then run on the Render instance. This is API-free inference, not a model-free system. Classifiers can make mistakes; NSFW classification does not establish age, consent, identity, or legality. Do not use it for age verification. The bot does not identify real people.
+
+## Render
+1. Create MongoDB (Atlas works) and allow Render to connect.
+2. Push this project to your GitHub repository and create a Render Blueprint from `render.yaml`.
+3. Set `API_ID`, `API_HASH`, `BOT_TOKEN`, `MONGODB_URL`, and `ADMIN_ID`.
+4. Enable inline mode with @BotFather `/setinline`.
+5. Add the bot to source chats with required permissions.
+6. Send `/add <chat_id>`, then `/index <chat_id>`.
+
+Use a Render instance with at least 4 GB RAM; 8 GB is preferable with CLIP enabled. The persistent 5 GB disk caches model weights. Render free instances are not suitable for this workload. CPU inference can be slow. `ENABLE_CLIP_TAGS=false` reduces memory but also reduces scene/object tags.
+
+## Optional environment variables
+- `ENABLE_CLIP_TAGS=false`
+- `CAPTION_MODEL`, `NSFW_MODEL`, `CLIP_MODEL`
+- `TORCH_DEVICE=cuda` only on a compatible CUDA host
+- `AI_DELAY=2`
+- `PUBLIC_INLINE=true` to permit public inline searches (default admin-only)
+
+Telegram API credentials, MongoDB, and source-chat access are still required. Those are not AI services.

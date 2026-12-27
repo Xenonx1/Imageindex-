@@ -1,15 +1,25 @@
 services:
   - type: web
-    name: telegram-image-search
+    name: telegram-image-indexer-local
     runtime: python
-    plan: free
-    buildCommand: pip install -r requirements.txt
+    plan: starter
+    buildCommand: pip install --no-cache-dir -r requirements.txt
     startCommand: python bot.py
     healthCheckPath: /health
+    disk:
+      name: model-cache
+      mountPath: /var/data
+      sizeGB: 5
     envVars:
       - {key: API_ID, sync: false}
       - {key: API_HASH, sync: false}
       - {key: BOT_TOKEN, sync: false}
       - {key: MONGODB_URL, sync: false}
       - {key: ADMIN_ID, sync: false}
-      - {key: AI_KEY, sync: false}
+      - {key: HF_HOME, value: /var/data/huggingface}
+      - {key: TRANSFORMERS_CACHE, value: /var/data/huggingface}
+      - {key: CAPTION_MODEL, value: Salesforce/blip-image-captioning-base}
+      - {key: NSFW_MODEL, value: Falconsai/nsfw_image_detection}
+      - {key: CLIP_MODEL, value: openai/clip-vit-base-patch32}
+      - {key: ENABLE_CLIP_TAGS, value: "true"}
+      - {key: AI_DELAY, value: "2"}
