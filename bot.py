@@ -1,6 +1,6 @@
-import os, asyncio, logging, aiohttp
+import os, re, asyncio, logging, aiohttp
 from aiohttp import web
-from telethon import TelegramClient, events, utils
+from telethon import TelegramClient, Button, events, utils
 from telethon.sessions import StringSession
 from telethon.tl.types import Chat, MessageActionTopicCreate, MessageActionTopicEdit
 import db, ai
@@ -20,6 +20,7 @@ HELP = """/add <id or @username>, /chats, /remove <id>
 /check, /topics, /title <id> <name>, /stats
 AI: /tagstatus, /tagpause, /tagresume, /retry
 /tag - reply to an image in an added chat to tag it again
+/tags [word] - popular tags as search buttons
 Search: @botname words, #tag, word*"""
 
 def topic_of(m):
@@ -138,6 +139,21 @@ async def command(e):
         await db.d.chats.update_one({"_id": chat_id}, {"$set": {"title": title},
                                     "$setOnInsert": {"last_id": 0, "indexing": False}}, upsert=True)
         await e.reply(f"Added {title}. Now /index {chat_id}")
+    elif cmd == "tags":
+        word = arg.lstrip("#").lower()
+        pipe = [{"$match": {"status": {"$ne": "blocked"}}}, {"$unwind": "$tags"}]
+        if word:
+            pipe.append({"$match": {"tags": {"$regex": re.escape(word)}}})
+        pipe += [{"$group": {"_id": "$tags", "n": {"$sum": 1}}}, {"$sort": {"n": -1, "_id": 1}},
+                 {"$limit": 40}]
+        cur = await db.d.images.aggregate(pipe, allowDiskUse=True)
+        found = await cur.to_list()
+        if not found:
+            return await e.reply("No matching tags yet.")
+        buttons = [Button.switch_inline(f"#{t['_id']} ({t['n']})"[:60], f"#{t['_id']}", same_peer=True)
+                   for t in found]
+        await e.reply("Tap a tag to search. Filter with /tags word",
+                      buttons=[buttons[i:i + 2] for i in range(0, len(buttons), 2)])
     elif cmd == "chats":
         lines = [f"{c['title']} | {c['_id']} | {await db.d.images.count_documents({'chat_id': c['_id']})} images"
                  for c in chats]
