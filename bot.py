@@ -25,9 +25,14 @@ AI: /tagstatus, /tagpause, /tagresume, /retry [all]
 /purge - delete blocked images from their chats
 /autotag - redo tags from file names
 Send me a .torrent file to tag matching images
+/tagset name - reply to one image to tag its whole set
 /tag - reply to an image in an added chat to tag it again
 /tags [word] - popular tags as search buttons
 Search: @botname words, #tag, word*"""
+
+USAGE = {"tag": "Reply to an image with /tag to redo its AI tags.",
+         "batch": "Reply to the first image: /batch [count] name",
+         "tagset": "Reply to any image of a set: /tagset name"}
 
 def topic_of(m):
     r = m.reply_to
@@ -58,13 +63,14 @@ async def ingest(m, chat):
     wake.set()
     return n
 
-async def run_index(chat_id, reply):
+async def run_index(chat_id, reply=None):
     try:
         await db.d.chats.update_one({"_id": chat_id}, {"$set": {"indexing": True}})
         chat = await db.d.chats.find_one({"_id": chat_id})
         probe = await bot.send_message(chat_id, ".")     # bots can't read history: find newest ID
         await probe.delete()
-        status, found = await reply(f"Indexing {chat['title']}..."), 0
+        status = await reply(f"Indexing {chat['title']}...") if reply else None
+        found = 0
         skip = {"files": 0, "videos": 0, "saved already": 0, "text/deleted": 0}
         for n, start in enumerate(range(chat["last_id"] + 1, probe.id, 100)):
             ids = list(range(start, min(start + 100, probe.id)))
@@ -79,13 +85,14 @@ async def run_index(chat_id, reply):
                             else "files" if m and m.document else "text/deleted")
                     skip[kind] += 1
             await db.d.chats.update_one({"_id": chat_id}, {"$set": {"last_id": ids[-1]}})
-            if n % 20 == 0:
+            if status and n % 20 == 0:
                 await status.edit(f"{chat['title']}: {ids[-1]}/{probe.id}, new images {found}\nSkipped: {skip}")
         await db.d.chats.update_one({"_id": chat_id}, {"$set": {"indexing": False}})
-        await status.edit(f"Done: {chat['title']}, {found} new images.\nSkipped: {skip}")
+        await (status.edit if status else notify)(f"Done: {chat['title']}, {found} new images.\nSkipped: {skip}")
     except Exception as exc:
         log.exception("index")
-        await reply(f"Indexing {chat_id} stopped: {exc}\nSend /index {chat_id} to resume.")
+        if reply:
+            await reply(f"Indexing {chat_id} stopped: {exc}\nIt will retry by itself.")
     finally:
         if jobs.get(chat_id) is asyncio.current_task():
             jobs.pop(chat_id)
@@ -96,6 +103,47 @@ async def notify(text):
             await bot.send_message(a, text)
         except Exception:
             pass
+
+async def autopilot():
+    """Starts and resumes indexing, and retries failed tags up to 3 times."""
+    while True:
+        try:
+            async for c in db.d.chats.find({"stopped": {"$ne": True},
+                                            "$or": [{"indexing": True}, {"last_id": 0}]}):
+                if c["_id"] not in jobs:
+                    jobs[c["_id"]] = asyncio.create_task(run_index(c["_id"]))
+            r = await db.d.images.update_many({"status": "error", "tries": {"$not": {"$gte": 3}}},
+                                              {"$set": {"status": "new"}, "$inc": {"tries": 1}})
+            if r.modified_count:
+                wake.set()
+        except Exception:
+            log.exception("autopilot")
+        await asyncio.sleep(300)
+
+async def tag_set(chat_id, msg_id, name):
+    """Tags the whole set around one image: neighbours with the same source name."""
+    rows = await db.d.images.find({"chat_id": chat_id, "status": {"$ne": "blocked"},
+                                   "msg_id": {"$gte": msg_id - 600, "$lte": msg_id + 600}}
+                                  ).sort("msg_id", 1).to_list()
+    at = next((i for i, r in enumerate(rows) if r["msg_id"] == msg_id), None)
+    if at is None:
+        return 0
+    async def source(r):
+        return (await context.find(bot, fetch_lock, chat_id, r["msg_id"]))[1], auto.stem(r["caption"])
+    mine, members = await source(rows[at]), [rows[at]]
+    for side in (rows[at + 1:], rows[:at][::-1]):
+        last = msg_id
+        for r in side:
+            if abs(r["msg_id"] - last) > 3:
+                break
+            other = await source(r)
+            if any(a and b and a != b for a, b in zip(mine, other)):
+                break
+            members.append(r)
+            last = r["msg_id"]
+    await db.d.images.update_many({"_id": {"$in": [r["_id"] for r in members]}}, {"$addToSet": {
+        "tags": db.slug(name), "words": {"$each": db.words(name)}}})
+    return len(members)
 
 async def tagger():
     told = ""
@@ -165,6 +213,13 @@ async def command(e):
         await db.d.images.update_many({"_id": {"$in": [r["_id"] for r in rows]}}, {"$addToSet": {
             "tags": db.slug(name), "words": {"$each": db.words(name)}}})
         return await e.reply(f"Tagged {len(rows)} images #{db.slug(name)}")
+    if cmd == "tagset" and e.is_reply:
+        if not db.slug(arg):
+            return await e.reply("Use: /tagset name, as a reply to an image")
+        n = await tag_set(e.chat_id, (await e.get_reply_message()).id, arg)
+        return await e.reply(f"Tagged {n} images #{db.slug(arg)}" if n else "That image isn't in the index.")
+    if cmd in USAGE and not e.is_reply:
+        return await e.reply(USAGE[cmd])
     if not e.is_private:
         return
     num = int(arg) if arg.lstrip("-").isdigit() else None
@@ -181,7 +236,9 @@ async def command(e):
             return await e.reply(f"Can't open it. Make the bot admin there. {exc}")
         await db.d.chats.update_one({"_id": chat_id}, {"$set": {"title": title},
                                     "$setOnInsert": {"last_id": 0, "indexing": False}}, upsert=True)
-        await e.reply(f"Added {title}. Now /index {chat_id}")
+        if chat_id not in jobs:
+            jobs[chat_id] = asyncio.create_task(run_index(chat_id, e.respond))
+        await e.reply(f"Added {title}. Indexing starts by itself.")
     elif cmd == "tags":
         word = arg.lstrip("#").lower()
         pipe = [{"$match": {"status": {"$ne": "blocked"}}}, {"$unwind": "$tags"}]
@@ -212,14 +269,18 @@ async def command(e):
         if not targets:
             return await e.reply("Use /add first.")
         for cid in targets:
-            if cid not in jobs:
-                if cmd == "reindex":
-                    await db.d.chats.update_one({"_id": cid}, {"$set": {"last_id": 0}})
-                jobs[cid] = asyncio.create_task(run_index(cid, e.respond))
+            if cid in jobs:
+                if cmd == "index":
+                    await e.reply(f"{cid} is already indexing.")
+                    continue
+                jobs.pop(cid).cancel()
+            await db.d.chats.update_one({"_id": cid}, {"$set": {"stopped": False, "indexing": True}
+                                        | ({"last_id": 0} if cmd == "reindex" else {})})
+            jobs[cid] = asyncio.create_task(run_index(cid, e.respond))
     elif cmd == "stop":
         for cid in list(jobs):
             jobs.pop(cid).cancel()
-        await db.d.chats.update_many({}, {"$set": {"indexing": False}})
+        await db.d.chats.update_many({}, {"$set": {"indexing": False, "stopped": True}})
         await e.reply("Stopped. /index resumes.")
     elif cmd == "check":
         lines = []
@@ -233,7 +294,7 @@ async def command(e):
     elif cmd == "topics":
         lines = [f"{c['title']}: #{db.slug(t)}" for c in chats for t in c.get("topics", {}).values()]
         await e.reply("\n".join(lines)[:4000] or "No topics found yet.")
-    elif cmd == "title" and len(arg.split(maxsplit=1)) == 2:
+    elif cmd == "title" and len(arg.split(maxsplit=1)) == 2 and arg.split()[0].lstrip("-").isdigit():
         cid, name = arg.split(maxsplit=1)
         cid = int(cid)
         await db.d.chats.update_one({"_id": cid}, {"$set": {"title": name}})
@@ -291,6 +352,9 @@ async def command(e):
         r = await db.d.images.update_many({"status": {"$in": again}}, {"$set": {"status": "new"}})
         wake.set()
         await e.reply(f"Queued {r.modified_count} again.")
+    else:
+        await e.reply({"add": "Use: /add -100...", "remove": "Use: /remove -100...",
+                       "title": "Use: /title -100... name"}.get(cmd, "Unknown command. See /help"))
 
 @bot.on(events.NewMessage())
 async def live(e):
@@ -368,8 +432,7 @@ async def main():
     worker = asyncio.create_task(tagger())
     totals = asyncio.create_task(db.refresh_counts())
     namer = asyncio.create_task(auto.worker(bot, fetch_lock))
-    async for c in db.d.chats.find({"indexing": True}):     # resume after a restart
-        jobs[c["_id"]] = asyncio.create_task(run_index(c["_id"], lambda t: bot.send_message(min(ADMINS), t)))
+    pilot = asyncio.create_task(autopilot())
     await bot.run_until_disconnected()
 
 if __name__ == "__main__":

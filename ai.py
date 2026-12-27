@@ -7,8 +7,9 @@ MODEL = os.getenv("AI_MODEL", "qwen/qwen3.8-27b")
 PROMPT = """First check: if this image is sexual or shows nudity and any person or character in it, real or drawn, is or looks under 18, reply only: BLOCK
 Otherwise reply in exactly this format:
 CAPTION: one factual sentence, including readable text
-TAGS: 15 to 25 short comma-separated search tags, one or two words each
-Cover: type (photo, cosplay, anime, hentai, screenshot, meme), character and series if clearly recognizable, number of people, hair, clothing, pose, setting, colors, and any adult category that clearly applies (example: futa).
+SCENE: one sentence on the overall scene: place, what is happening, lighting and mood
+TAGS: 20 to 30 short comma-separated search tags, one or two words each
+Cover: type (photo, cosplay, anime, hentai, screenshot, meme), character and series if clearly recognizable, number of people, hair, clothing, pose, setting, overall scene, activity, mood, colors, and any adult category that clearly applies (example: futa).
 Never name real people."""
 REFUSAL = re.compile(r"\b(i can[’']?t|i cannot|i won[’']?t|i am unable|i[’']m unable|i[’']m sorry|not able to)\b", re.I)
 
