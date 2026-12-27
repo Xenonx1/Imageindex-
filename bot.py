@@ -21,6 +21,7 @@ HELP = """/add <id or @username>, /chats, /remove <id>
 /check, /topics, /title <id> <name>, /stats
 AI: /tagstatus, /tagpause, /tagresume, /retry [all]
 /batch [count] name - reply to the first image to tag a whole set
+/purge - delete blocked images from their chats
 /tag - reply to an image in an added chat to tag it again
 /tags [word] - popular tags as search buttons
 Search: @botname words, #tag, word*"""
@@ -236,6 +237,28 @@ async def command(e):
         paused = cmd == "tagpause"
         wake.set()
         await e.reply("Paused." if paused else "Resumed.")
+    elif cmd == "purge":
+        rows = await db.d.images.find({"status": "blocked"}, {"chat_id": 1, "msg_id": 1}).to_list()
+        if arg.lower() != "confirm":
+            return await e.reply(f"{len(rows)} blocked images. /purge confirm deletes them from their "
+                                 "chats for good, without showing them.")
+        by_chat, done, failed = {}, 0, 0
+        for r in rows:
+            by_chat.setdefault(r["chat_id"], []).append(r)
+        for cid, items in by_chat.items():
+            for n in range(0, len(items), 100):
+                part = items[n:n + 100]
+                try:
+                    p = await bot.get_permissions(cid, "me")
+                    if not p.delete_messages:
+                        raise PermissionError("no delete permission")
+                    await bot.delete_messages(cid, [r["msg_id"] for r in part])
+                    await db.d.images.delete_many({"_id": {"$in": [r["_id"] for r in part]}})
+                    done += len(part)
+                except Exception:
+                    log.exception("purge")
+                    failed += len(part)
+        await e.reply(f"Deleted {done}. Failed {failed} (give the bot delete permission and run again).")
     elif cmd == "retry":
         again = ["error", "refused"] + (["ok"] if arg.lower() == "all" else [])
         r = await db.d.images.update_many({"status": {"$in": again}}, {"$set": {"status": "new"}})
