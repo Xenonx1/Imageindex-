@@ -17,11 +17,13 @@ class Busy(Exception):
         super().__init__(why)
         self.wait = wait
 
-async def describe(http, data):
+async def describe(http, data, context=""):
     """Returns (status, caption, tags)."""
     image = "data:image/jpeg;base64," + base64.b64encode(data).decode()
     body = {"model": MODEL, "max_tokens": 800, "temperature": 0.2, "messages": [{"role": "user", "content": [
-        {"type": "text", "text": PROMPT}, {"type": "image_url", "image_url": {"url": image}}]}]}
+        {"type": "text", "text": PROMPT + (
+            "\nText posted with this batch (use it for character and series tags; reply BLOCK if it "
+            "indicates a minor in sexual content): " + context if context else "")}, {"type": "image_url", "image_url": {"url": image}}]}]}
     if "groq.com" in URL:
         body["reasoning_effort"] = "none"
     headers = {"Authorization": f"Bearer {KEY}"} if KEY else {}

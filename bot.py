@@ -3,7 +3,7 @@ from aiohttp import web
 from telethon import TelegramClient, Button, events, utils
 from telethon.sessions import StringSession
 from telethon.tl.types import Chat, MessageActionTopicCreate, MessageActionTopicEdit
-import db, ai
+import db, ai, context
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
@@ -20,6 +20,7 @@ HELP = """/add <id or @username>, /chats, /remove <id>
 /index [id] load old images (resumes), /reindex [id], /stop
 /check, /topics, /title <id> <name>, /stats
 AI: /tagstatus, /tagpause, /tagresume, /retry [all]
+/batch [count] name - reply to the first image to tag a whole set
 /tag - reply to an image in an added chat to tag it again
 /tags [word] - popular tags as search buttons
 Search: @botname words, #tag, word*"""
@@ -98,11 +99,21 @@ async def tagger():
                 if not m or not m.photo:
                     await db.d.images.delete_one({"_id": row["_id"]})
                     continue
-                status, caption, tags = await ai.describe(http, await m.download_media(file=bytes))
+                album, zipname = await context.find(bot, fetch_lock, row["chat_id"], row["msg_id"])
+                saved = await db.d.settings.find_one({"_id": "ai"})    # set by the Colab cell
+                if saved:
+                    ai.URL = saved["url"]
+                status, caption, tags = await ai.describe(http, await m.download_media(file=bytes),
+                                                          " | ".join(filter(None, [zipname, album])))
                 change = {"$set": {"status": status, "ai": caption}}
+                if status != "blocked" and (zipname or album):
+                    extra = [db.slug(zipname)] if zipname else []
+                    change["$addToSet"] = {"tags": {"$each": extra},
+                                           "words": {"$each": db.words(zipname, album)}}
                 if status == "ok":
-                    change["$addToSet"] = {"tags": {"$each": tags},
-                                           "words": {"$each": db.words(caption, " ".join(tags))}}
+                    extra = [db.slug(zipname)] if zipname else []
+                    change["$addToSet"] = {"tags": {"$each": tags + extra},
+                        "words": {"$each": db.words(caption, " ".join(tags), zipname, album)}}
                 await db.d.images.update_one({"_id": row["_id"]}, change)
                 told = ""
                 await asyncio.sleep(float(os.getenv("AI_DELAY", "7")))
@@ -131,6 +142,17 @@ async def command(e):
                                          {"$set": {"status": "new"}})
         wake.set()
         return await e.reply("Queued." if r.matched_count else "That image isn't in the index.")
+    if cmd == "batch" and e.is_reply:
+        first = (await e.get_reply_message()).id
+        head, _, rest = arg.partition(" ")
+        count, name = (int(head), rest) if head.isdigit() and rest else (100, arg)
+        if not db.slug(name):
+            return await e.reply("Use: /batch [count] name, as a reply to the first image")
+        rows = await db.d.images.find({"chat_id": e.chat_id, "msg_id": {"$gte": first}},
+                                      {"_id": 1}).sort("msg_id", 1).limit(min(count, 2000)).to_list()
+        await db.d.images.update_many({"_id": {"$in": [r["_id"] for r in rows]}}, {"$addToSet": {
+            "tags": db.slug(name), "words": {"$each": db.words(name)}}})
+        return await e.reply(f"Tagged {len(rows)} images #{db.slug(name)}")
     if not e.is_private:
         return
     num = int(arg) if arg.lstrip("-").isdigit() else None
