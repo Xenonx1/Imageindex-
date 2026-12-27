@@ -3,7 +3,7 @@ from aiohttp import web
 from telethon import TelegramClient, Button, events, utils
 from telethon.sessions import StringSession
 from telethon.tl.types import Chat, MessageActionTopicCreate, MessageActionTopicEdit
-import db, ai, context
+import db, ai, context, auto, torrents
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
@@ -22,6 +22,8 @@ HELP = """/add <id or @username>, /chats, /remove <id>
 AI: /tagstatus, /tagpause, /tagresume, /retry [all]
 /batch [count] name - reply to the first image to tag a whole set
 /purge - delete blocked images from their chats
+/autotag - redo tags from file names
+Send me a .torrent file to tag matching images
 /tag - reply to an image in an added chat to tag it again
 /tags [word] - popular tags as search buttons
 Search: @botname words, #tag, word*"""
@@ -32,6 +34,9 @@ def topic_of(m):
         return r.reply_to_top_id or r.reply_to_msg_id
     return None
 
+def is_torrent(m):
+    return bool(m.document and (m.file.name or "").lower().endswith(".torrent") and m.file.size < 5_000_000)
+
 async def ingest(m, chat):
     """Saves one message; also learns forum topic names from service messages."""
     action = getattr(m, "action", None)
@@ -40,6 +45,11 @@ async def ingest(m, chat):
         chat.setdefault("topics", {})[str(tid)] = action.title
         await db.d.chats.update_one({"_id": chat["_id"]}, {"$set": {f"topics.{tid}": action.title}})
         return 0
+    if m is not None and is_torrent(m):
+        try:
+            await torrents.store(await m.download_media(file=bytes))
+        except Exception:
+            log.exception("torrent")
     if m is None or not m.photo:
         return 0
     topic = chat.get("topics", {}).get(str(topic_of(m)), "")
@@ -232,6 +242,7 @@ async def command(e):
     elif cmd in ("stats", "tagstatus"):
         cur = await db.d.images.aggregate([{"$group": {"_id": "$status", "n": {"$sum": 1}}}])
         lines = [f"{r['_id']}: {r['n']}" for r in await cur.to_list()]
+        lines.append(f"name-tagged: {await db.d.images.count_documents({'named': True})}")
         await e.reply("\n".join(lines + [f"model: {ai.MODEL}", "PAUSED" if paused else "running"]))
     elif cmd in ("tagpause", "tagresume"):
         paused = cmd == "tagpause"
@@ -245,21 +256,35 @@ async def command(e):
         by_chat, done, failed, errors = {}, 0, 0, set()
         for r in rows:
             by_chat.setdefault(r["chat_id"], []).append(r)
+        deleter, session = bot, os.getenv("SESSION_STRING", "").strip()
+        if session:                     # a user account can delete old posts
+            deleter = TelegramClient(StringSession(session), int(os.environ["API_ID"]),
+                                     os.environ["API_HASH"], receive_updates=False)
+            await deleter.connect()
+            if not await deleter.is_user_authorized():
+                await deleter.disconnect()
+                return await e.reply("SESSION_STRING is invalid or expired.")
+            await deleter.get_dialogs()     # learns the chats
         for cid, items in by_chat.items():
             for n in range(0, len(items), 100):
                 part = items[n:n + 100]
                 try:
-                    p = await bot.get_permissions(cid, "me")
+                    p = await deleter.get_permissions(cid, "me")
                     if not p.delete_messages:
                         raise PermissionError("no delete permission")
-                    await bot.delete_messages(cid, [r["msg_id"] for r in part])
+                    await deleter.delete_messages(cid, [r["msg_id"] for r in part])
                     await db.d.images.delete_many({"_id": {"$in": [r["_id"] for r in part]}})
                     done += len(part)
                 except Exception as exc:
                     log.exception("purge")
                     failed += len(part)
                     errors.add(f"{cid}: {type(exc).__name__}: {exc}"[:200])
+        if deleter is not bot:
+            await deleter.disconnect()
         await e.reply("\n".join([f"Deleted {done}. Failed {failed}."] + sorted(errors))[:4000])
+    elif cmd == "autotag":
+        r = await db.d.images.update_many({}, {"$set": {"named": False}})
+        await e.reply(f"Name tagging will redo {r.modified_count} images.")
     elif cmd == "retry":
         again = ["error", "refused"] + (["ok"] if arg.lower() == "all" else [])
         r = await db.d.images.update_many({"status": {"$in": again}}, {"$set": {"status": "new"}})
@@ -268,7 +293,13 @@ async def command(e):
 
 @bot.on(events.NewMessage())
 async def live(e):
-    if e.photo:
+    if e.sender_id in ADMINS and e.is_private and is_torrent(e.message):
+        try:
+            title, count, tagged = await torrents.store(await e.message.download_media(file=bytes))
+            await e.reply(f"{title[:200]}: {count} images listed, {tagged} indexed images tagged.")
+        except Exception as exc:
+            await e.reply(f"Couldn't read that torrent: {exc}")
+    elif e.photo or is_torrent(e.message):
         chat = await db.d.chats.find_one({"_id": e.chat_id})
         if chat:
             await ingest(e.message, chat)
@@ -310,6 +341,7 @@ async def main():
     await db.init(os.environ["MONGODB_URL"])
     await bot.start(bot_token=os.environ["BOT_TOKEN"])
     worker = asyncio.create_task(tagger())
+    namer = asyncio.create_task(auto.worker(bot, fetch_lock))
     async for c in db.d.chats.find({"indexing": True}):     # resume after a restart
         jobs[c["_id"]] = asyncio.create_task(run_index(c["_id"], lambda t: bot.send_message(min(ADMINS), t)))
     await bot.run_until_disconnected()

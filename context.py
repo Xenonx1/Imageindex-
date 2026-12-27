@@ -1,5 +1,5 @@
 """Finds the batch name and album caption that belong to an image."""
-import os, re
+import os, re, asyncio
 from urllib.parse import unquote_plus
 
 ARCHIVE = re.compile(r"\.(zip|rar|7z|cbz|cbr|torrent)(\.\d+)?$", re.I)
@@ -25,6 +25,7 @@ async def load(bot, lock, chat_id, msg_id):
         ids = list(range(max(1, msg_id - 80), msg_id + RANGE + 1))
         async with lock:
             msgs = await bot.get_messages(chat_id, ids=ids)
+            await asyncio.sleep(1)
         if len(cache) > 5000:
             cache.clear()
         for i, m in zip(ids, msgs):
@@ -33,6 +34,7 @@ async def load(bot, lock, chat_id, msg_id):
 
 async def find(bot, lock, chat_id, msg_id):
     group = (await load(bot, lock, chat_id, msg_id))[0]
+    await load(bot, lock, chat_id, msg_id + RANGE)      # make sure the look-ahead is there
     near = {i: cache.get((chat_id, i)) for i in range(msg_id - RANGE, msg_id + RANGE + 1)}
     near = {i: v for i, v in near.items() if v}
     album = [i for i, v in near.items() if group and v[0] == group] or [msg_id]

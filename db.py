@@ -19,6 +19,7 @@ async def init(url):
     await d.images.create_index("words")
     await d.images.create_index("tags")
     await d.images.create_index("status")
+    await d.tfiles.create_index("key")
 
 async def add_image(msg, chat_id, chat_title, topic):
     if not msg or not msg.photo:        # files sent as documents are skipped
