@@ -14,6 +14,7 @@ bot = TelegramClient(StringSession(), int(os.environ["API_ID"]), os.environ["API
 jobs = {}                       # chat_id -> index task
 paused = False
 wake = asyncio.Event()
+fetch_lock = asyncio.Lock()     # one history request at a time across all groups
 
 HELP = """/add <id or @username>, /chats, /remove <id>
 /index [id] load old images (resumes), /reindex [id], /stop
@@ -54,7 +55,10 @@ async def run_index(chat_id, reply):
         skip = {"files": 0, "videos": 0, "saved already": 0, "text/deleted": 0}
         for n, start in enumerate(range(chat["last_id"] + 1, probe.id, 100)):
             ids = list(range(start, min(start + 100, probe.id)))
-            for m in await bot.get_messages(chat_id, ids=ids):
+            async with fetch_lock:
+                batch = await bot.get_messages(chat_id, ids=ids)
+                await asyncio.sleep(2)      # leaves room for inline searches
+            for m in batch:
                 new = await ingest(m, chat)
                 found += new
                 if not new:
@@ -64,7 +68,6 @@ async def run_index(chat_id, reply):
             await db.d.chats.update_one({"_id": chat_id}, {"$set": {"last_id": ids[-1]}})
             if n % 20 == 0:
                 await status.edit(f"{chat['title']}: {ids[-1]}/{probe.id}, new images {found}\nSkipped: {skip}")
-            await asyncio.sleep(1)
         await db.d.chats.update_one({"_id": chat_id}, {"$set": {"indexing": False}})
         await status.edit(f"Done: {chat['title']}, {found} new images.\nSkipped: {skip}")
     except Exception as exc:
