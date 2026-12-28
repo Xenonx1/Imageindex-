@@ -2,7 +2,7 @@ import os, re, asyncio, logging, aiohttp
 from aiohttp import web
 from telethon import TelegramClient, Button, events, utils
 from telethon.sessions import StringSession
-from telethon.tl.types import Chat, MessageActionTopicCreate, MessageActionTopicEdit
+from telethon.tl.types import InputPeerChannel, Chat, MessageActionTopicCreate, MessageActionTopicEdit
 import db, ai, context, auto, torrents
 
 logging.basicConfig(level=logging.INFO)
@@ -30,6 +30,19 @@ async def resolve_chat(chat_id):
         entity = await reader.get_entity(chat_id)
     _entity_cache[chat_id] = entity
     return entity
+
+async def bot_peer(chat_id):
+    """The bot's own handle for a chat, remembered across restarts."""
+    try:
+        peer = await bot.get_input_entity(chat_id)
+        if isinstance(peer, InputPeerChannel):
+            await db.d.chats.update_one({"_id": chat_id}, {"$set": {"bot_hash": peer.access_hash}})
+        return peer
+    except ValueError:
+        c = await db.d.chats.find_one({"_id": chat_id})
+        if not c or "bot_hash" not in c:
+            raise
+        return InputPeerChannel(utils.resolve_id(chat_id)[0], c["bot_hash"])
 
 HELP = """/add <id or @username>, /chats, /remove <id>
 /index [id] load old images (resumes), /reindex [id], /stop
@@ -130,7 +143,7 @@ async def tagger():
                     await db.d.images.delete_one({"_id": row["_id"]})
                     continue
                 source_entity = await resolve_chat(row["chat_id"])
-                album, zipname = await context.find(reader, fetch_lock, source_entity, row["msg_id"])
+                album, zipname = await context.find(reader, fetch_lock, row["chat_id"], row["msg_id"])
                 status, caption, tags = await ai.describe(http, await m.download_media(file=bytes),
                                                           " | ".join(filter(None, [zipname, album])))
                 change = {"$set": {"status": status, "ai": caption}}
@@ -333,14 +346,14 @@ async def inline(e):
         by_chat.setdefault(r["chat_id"], []).append(r["msg_id"])
     for cid, ids in by_chat.items():     # fresh fetch: file references expire
         try:
-            source_entity = await resolve_chat(cid)
-            for m in await reader.get_messages(source_entity, ids=ids):
+            for m in await bot.get_messages(await bot_peer(cid), ids=ids):
                 if m and m.photo:
                     photos[(cid, m.id)] = m.photo
         except Exception as exc:
             log.warning("cannot read %s: %s", cid, exc)
     results = [await e.builder.photo(photos[k], id=str(photos[k].id))
                for r in rows if (k := (r["chat_id"], r["msg_id"])) in photos]
+    log.info("inline %r: %d matches, %d loaded", e.text, len(rows), len(results))
     await e.answer(results, gallery=True, private=True, cache_time=5,
                    next_offset=str(offset + 30) if len(rows) == 30 else None)
 
@@ -365,7 +378,8 @@ async def main():
         log.info("Historical reader user session connected.")
     else:
         log.warning("SESSION_STRING not configured: historical channel indexing will fail for bot accounts.")
-    worker = asyncio.create_task(tagger())
+    if os.getenv("LOCAL_AI", "true").lower() == "true":
+        worker = asyncio.create_task(tagger())
     namer = asyncio.create_task(auto.worker(reader, fetch_lock))
     async for c in db.d.chats.find({"indexing": True}):     # resume after a restart
         jobs[c["_id"]] = asyncio.create_task(run_index(c["_id"], lambda t: bot.send_message(min(ADMINS), t)))
