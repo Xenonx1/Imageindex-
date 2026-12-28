@@ -375,6 +375,7 @@ async def main():
         await reader.connect()
         if not await reader.is_user_authorized():
             raise RuntimeError("SESSION_STRING is invalid/expired; generate a fresh user session.")
+        await reader.get_dialogs(limit=None)     # so chats can be opened by ID
         log.info("Historical reader user session connected.")
     else:
         log.warning("SESSION_STRING not configured: historical channel indexing will fail for bot accounts.")
