@@ -18,18 +18,35 @@ fetch_lock = asyncio.Lock()     # one history request at a time across all group
 _entity_cache = {}
 reader = bot  # falls back to bot for live-message-only operation
 
+dialog_lock = asyncio.Lock()
+
 async def resolve_chat(chat_id):
-    """Resolve a persisted peer using the user session when configured."""
+    """Resolve a chat for the reader. The chat list is walked by one job at a time."""
     if chat_id in _entity_cache:
         return _entity_cache[chat_id]
-    try:
-        entity = await reader.get_entity(chat_id)
-    except (ValueError, TypeError):
-        # Refresh dialog cache; the reader must be a member of the source chat.
-        await reader.get_dialogs(limit=None)
-        entity = await reader.get_entity(chat_id)
-    _entity_cache[chat_id] = entity
-    return entity
+    async with dialog_lock:
+        if chat_id not in _entity_cache:
+            try:
+                _entity_cache[chat_id] = await reader.get_entity(chat_id)
+            except (ValueError, TypeError):
+                wanted = {c["_id"] async for c in db.d.chats.find({}, {"_id": 1})} | {chat_id}
+                async for dialog in reader.iter_dialogs():
+                    if dialog.id in wanted:
+                        _entity_cache[dialog.id] = dialog.entity
+                    if wanted <= _entity_cache.keys():
+                        break      # no need to read the rest of the list
+    if chat_id not in _entity_cache:
+        raise ValueError(f"The session account is not in chat {chat_id}")
+    return _entity_cache[chat_id]
+
+async def start_namer():
+    """The name tagger starts only after the reader knows the chats."""
+    async for c in db.d.chats.find({}, {"_id": 1}):
+        try:
+            await resolve_chat(c["_id"])
+        except Exception as exc:
+            log.warning("cannot open %s: %s", c["_id"], exc)
+    await auto.worker(reader, fetch_lock)
 
 async def bot_peer(chat_id):
     """The bot's own handle for a chat, remembered across restarts."""
@@ -375,13 +392,12 @@ async def main():
         await reader.connect()
         if not await reader.is_user_authorized():
             raise RuntimeError("SESSION_STRING is invalid/expired; generate a fresh user session.")
-        await reader.get_dialogs(limit=None)     # so chats can be opened by ID
         log.info("Historical reader user session connected.")
     else:
         log.warning("SESSION_STRING not configured: historical channel indexing will fail for bot accounts.")
     if os.getenv("LOCAL_AI", "true").lower() == "true":
         worker = asyncio.create_task(tagger())
-    namer = asyncio.create_task(auto.worker(reader, fetch_lock))
+    namer = asyncio.create_task(start_namer())
     async for c in db.d.chats.find({"indexing": True}):     # resume after a restart
         jobs[c["_id"]] = asyncio.create_task(run_index(c["_id"], lambda t: bot.send_message(min(ADMINS), t)))
     await bot.run_until_disconnected()
